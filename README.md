@@ -205,16 +205,6 @@ npm run clean
 
 ---
 
-## Roadmap
-
-- [ ] MIDI input for real-time control
-- [ ] Multi-track layering
-- [ ] Preset system
-- [ ] VST/AU plugin version
-- [ ] Collaborative cloud library
-
----
-
 ## License
 
 MIT License - See [LICENSE](LICENSE) for details.
