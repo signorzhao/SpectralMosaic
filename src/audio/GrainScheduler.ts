@@ -157,6 +157,17 @@ function getSpectralFlux(
  * 检查是否在瞬态点附近
  * 支持用户设定的瞬态阈值（过滤弱瞬态）
  */
+/** 当前时间落在哪一段参考事件上。没有事件时返回 null，调度退回能量曲线。 */
+function findEventAt(analysis: ReferenceAnalysis, time: number) {
+  const events = analysis.events
+  if (!events || events.length === 0) return null
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+    if (time >= event.start && time < event.end) return event
+  }
+  return null
+}
+
 function isNearImpact(
   analysis: ReferenceAnalysis, 
   time: number, 
@@ -590,7 +601,10 @@ function scheduleGrains(
     if (time > analysis.duration) continue
     
     const energy = getEnergyAtTime(analysis, time, params)
-    const nearImpact = isNearImpact(analysis, time, params.snap, params.transientThreshold, params)
+    // 冲击事件强制击发；纹理事件留给下面的密度修正，避免只按响度堆叠。
+    const activeEvent = findEventAt(analysis, time)
+    const nearImpact = activeEvent?.kind === 'impact'
+      || isNearImpact(analysis, time, params.snap, params.transientThreshold, params)
     
     // 动态扩展：使用指数函数
     const expandedEnergy = Math.pow(energy.total, DYNAMIC_EXPONENT)
@@ -632,6 +646,19 @@ function scheduleGrains(
     } else if (localFlux > 0.15) {
       // 剧烈变化：允许更高密度
       smartDensity *= 1.3
+    }
+
+    if (activeEvent?.kind === 'impact') {
+      smartDensity *= 1.25
+    } else if (activeEvent) {
+      // 纹理段按段内起伏决定疏密：平稳就少铺，起伏大再加颗粒。
+      const eventFlux = Math.min(1, Math.max(0, activeEvent.flux))
+      if (eventFlux < 0.12) {
+        const cap = activeEvent.kind === 'tonalTexture' ? 1.15 : 1.4
+        smartDensity = Math.min(smartDensity, cap)
+      } else {
+        smartDensity *= 1 + eventFlux * 0.35
+      }
     }
     
     // Impact Click 层
@@ -758,6 +785,7 @@ export function startGrainPreview(
   console.log('[GrainScheduler] Starting preview...')
   console.log('[GrainScheduler] Analysis duration:', analysis.duration)
   console.log('[GrainScheduler] Impact count:', analysis.impactTimes.length)
+  console.log('[GrainScheduler] Events:', analysis.events?.length ?? 0)
   console.log('[GrainScheduler] Automation:', automation ? 'enabled' : 'disabled')
   
   const ctx = audioContext

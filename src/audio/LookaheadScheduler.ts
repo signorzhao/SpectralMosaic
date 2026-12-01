@@ -1,6 +1,10 @@
 /**
  * Lookahead Scheduler - 预调度音频播放
- * 
+ *
+ * 实时播放不走这里。App 使用 GrainScheduler。
+ * wasm-bindgen（--target web）把 engine_tick 导出成 ES 模块函数，
+ * 不会挂到 window.engine_tick，所以下面的可选调用目前不会执行。
+ *
  * 使用 requestAnimationFrame + 100ms lookahead 缓冲
  * 确保即使主线程卡顿，音频播放也不会中断
  */

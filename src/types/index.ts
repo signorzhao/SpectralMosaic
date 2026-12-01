@@ -91,18 +91,48 @@ export function getCategoryKey(band: FrequencyBand, isTonal: boolean): SliceCate
 
 // ============ 参考音频分析结果 ============
 
+/** 参考事件：一次击发，或一段铺上去的纹理。草稿，用户可以改。 */
+export type ReferenceEventKind = 'impact' | 'tonalTexture' | 'noiseTexture'
+
+export interface ReferenceEvent {
+  id: string
+  kind: ReferenceEventKind
+  start: number
+  end: number
+  /** Hz。段内置信音高不够时省略。 */
+  pitch?: number
+  /** 段内能量起伏，0 = 平稳，1 = 剧烈 */
+  flux: number
+  transientEnergy: number
+  tonalEnergy: number
+  noiseEnergy: number
+}
+
+/** ReferenceEditor 里可调的分段阈值。改它们会按已有轨迹重算草稿。 */
+export interface SegmentationThresholds {
+  /** 低于峰值能量这一比例的帧视为静音 */
+  energyGate: number
+  /** 瞬态占比达到该值、且是三者中最大时，帧记为 impact */
+  impactShare: number
+}
+
+export const DEFAULT_SEGMENTATION: SegmentationThresholds = {
+  energyGate: 0.045,
+  impactShare: 0.42,
+}
+
 export interface ReferenceAnalysis {
   duration: number
   sampleRate: number
   frameCount: number
   hopSize: number
-  // 频段能量曲线 (用于热力图)
+  // 频段能量曲线 (用于热力图)。切点见 FREQUENCY_BANDS：250 Hz / 4 kHz
   lowEnergy: Float32Array
   midEnergy: Float32Array
   highEnergy: Float32Array
   // 全局包络
   globalEnvelope: Float32Array
-  // 瞬态检测结果
+  // 瞬态检测结果（由 impact 事件回写，和草稿保持一致）
   impactIndices: number[]  // 采样索引
   impactTimes: number[]    // 时间点 (秒)
   // 调性分数
@@ -110,6 +140,14 @@ export interface ReferenceAnalysis {
   // === 音高序列功能 (Linear Pitch Sequencing) ===
   pitchCurve: Float32Array      // 逐帧音高 (Hz)，0 表示无法检测
   pitchConfidence: Float32Array // 逐帧音高置信度 (0-1)
+  // === STN：逐帧瞬态 / 调性 / 噪声能量，供后续按事件而不是固定间隔调度 ===
+  transientEnergy: Float32Array
+  tonalEnergy: Float32Array
+  noiseEnergy: Float32Array
+  /** 逐帧频谱通量，0–1 */
+  frameFlux: Float32Array
+  /** 分段草稿。调度可以按事件决定“击发”还是“铺纹理”。 */
+  events: ReferenceEvent[]
 }
 
 // ============ 应用参数 ============
