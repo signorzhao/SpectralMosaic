@@ -322,6 +322,9 @@ export function segmentReferenceEvents(
   let runs = runLength(classes)
   runs = bridgeGaps(runs, frameSecs, BRIDGE_GAP_SECS)
   runs = mergeSame(runs)
+  // 密连击先按峰值拆开，再让超长的单次连续瞬态改记成纹理。
+  runs = splitLongImpacts(runs, traces.transientEnergy, frameSecs, IMPACT_MAX_SECS)
+  runs = mergeSame(runs)
   reclassifyLongImpacts(runs, frameSecs, IMPACT_MAX_SECS)
   runs = mergeSame(runs)
   runs = absorbShort(runs, frameSecs, MIN_EVENT_SECS)
@@ -490,24 +493,163 @@ function reclassifyLongImpacts(runs: Run[], frameSecs: number, impactMaxSecs: nu
 
 function absorbShort(runs: Run[], frameSecs: number, minEventSecs: number): Run[] {
   const out: Run[] = []
-  for (const run of runs) {
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i]
     const dur = (run.end - run.start) * frameSecs
     const short = run.class !== 'impact' && dur < minEventSecs
     const prev = out[out.length - 1]
+    const next = runs[i + 1]
     if (prev && prev.end === run.start) {
       if (short) {
-        prev.end = run.end
-        continue
-      }
-      const prevDur = (prev.end - prev.start) * frameSecs
-      const prevShort = prev.class !== 'impact' && prevDur < minEventSecs
-      if (prevShort) {
-        const start = prev.start
-        out[out.length - 1] = { ...run, start }
-        continue
+        // 两次冲击之间的短间隔要留下来，否则 merge 会把一轮连击粘成一段。
+        const bridgesImpacts = prev.class === 'impact'
+          && next?.class === 'impact'
+          && next.start === run.end
+        if (!bridgesImpacts) {
+          prev.end = run.end
+          continue
+        }
+      } else {
+        const prevDur = (prev.end - prev.start) * frameSecs
+        const prevShort = prev.class !== 'impact' && prevDur < minEventSecs
+        if (prevShort) {
+          const earlier = out[out.length - 2]
+          const earlierIsImpact = earlier?.class === 'impact' && earlier.end === prev.start
+          // 不要把下一次冲击往回吞掉峰值之间留下的间隔。
+          const bridgesImpacts = earlierIsImpact && run.class === 'impact'
+          if (!bridgesImpacts) {
+            const start = prev.start
+            out[out.length - 1] = { ...run, start }
+            continue
+          }
+        }
       }
     }
     out.push({ ...run })
+  }
+  return out
+}
+
+const PEAK_FRACTION = 0.45
+const VALLEY_RATIO = 0.72
+const MIN_PEAK_SEPARATION = 3
+
+function findRollPeaks(transient: ArrayLike<number>, start: number, end: number): number[] {
+  if (end - start < 3) return []
+  let max = 0
+  for (let i = start; i < end; i++) max = Math.max(max, transient[i] || 0)
+  if (max <= 1e-8) return []
+  const floor = max * PEAK_FRACTION
+  const raw: number[] = []
+  for (let i = start; i < end; i++) {
+    const value = transient[i] || 0
+    if (value < floor) continue
+    const prev = i > start ? (transient[i - 1] || 0) : -1
+    const next = i + 1 < end ? (transient[i + 1] || 0) : -1
+    const isPeak = i === start
+      ? value > next
+      : i + 1 === end
+        ? value > prev
+        : value > prev && value >= next
+    if (isPeak) raw.push(i)
+  }
+  const accepted: number[] = []
+  for (const peak of raw) {
+    const last = accepted[accepted.length - 1]
+    if (last === undefined) {
+      accepted.push(peak)
+      continue
+    }
+    if (peak - last < MIN_PEAK_SEPARATION) {
+      if ((transient[peak] || 0) > (transient[last] || 0)) accepted[accepted.length - 1] = peak
+      continue
+    }
+    let valley = Infinity
+    for (let i = last + 1; i < peak; i++) valley = Math.min(valley, transient[i] || 0)
+    const limit = VALLEY_RATIO * Math.min(transient[last] || 0, transient[peak] || 0)
+    if (valley <= limit) accepted.push(peak)
+    else if ((transient[peak] || 0) > (transient[last] || 0)) accepted[accepted.length - 1] = peak
+  }
+  return accepted
+}
+
+function valleyIndex(transient: ArrayLike<number>, leftPeak: number, rightPeak: number): number {
+  let at = leftPeak + 1
+  let best = transient[at] || 0
+  for (let i = leftPeak + 1; i < rightPeak; i++) {
+    const value = transient[i] || 0
+    if (value < best) {
+      best = value
+      at = i
+    }
+  }
+  return at
+}
+
+/** 一段超长 impact 里如果有多个明显峰值，按峰拆开；平坦的长瞬态不动。 */
+function splitLongImpacts(
+  runs: Run[],
+  transient: ArrayLike<number>,
+  frameSecs: number,
+  impactMaxSecs: number,
+): Run[] {
+  const out: Run[] = []
+  const maxFrames = Math.max(1, Math.floor(impactMaxSecs / frameSecs))
+  const half = Math.max(1, Math.floor(maxFrames / 2))
+  for (const run of runs) {
+    const dur = (run.end - run.start) * frameSecs
+    if (run.class !== 'impact' || dur <= impactMaxSecs) {
+      out.push(run)
+      continue
+    }
+    const peaks = findRollPeaks(transient, run.start, run.end)
+    if (peaks.length < 2) {
+      out.push(run)
+      continue
+    }
+    const windows: Array<{ start: number; end: number }> = []
+    for (let p = 0; p < peaks.length; p++) {
+      const peak = peaks[p]
+      const leftLimit = p === 0 ? run.start : valleyIndex(transient, peaks[p - 1], peak) + 1
+      const rightLimit = p === peaks.length - 1 ? run.end : valleyIndex(transient, peak, peaks[p + 1])
+      let left = Math.max(leftLimit, peak - half)
+      let right = Math.min(rightLimit, left + maxFrames)
+      if (peak >= right) {
+        right = Math.min(rightLimit, peak + 1)
+        left = Math.max(leftLimit, right - maxFrames)
+      }
+      if (right > left) windows.push({ start: left, end: right })
+    }
+    let cursor = run.start
+    for (const window of windows) {
+      let start = window.start
+      let end = window.end
+      if (start < cursor) start = cursor
+      if (out.length > 0 && out[out.length - 1].class === 'impact' && start <= cursor && end > cursor + 1) {
+        out.push({ class: 'gap', start: cursor, end: cursor + 1 })
+        start = cursor + 1
+      }
+      if (start > cursor) {
+        const holeSecs = (start - cursor) * frameSecs
+        out.push({
+          class: holeSecs < MIN_EVENT_SECS ? 'gap' : 'noise',
+          start: cursor,
+          end: start,
+        })
+      }
+      if (end > start) {
+        out.push({ class: 'impact', start, end })
+        cursor = end
+      }
+    }
+    if (cursor < run.end) {
+      const holeSecs = (run.end - cursor) * frameSecs
+      out.push({
+        class: holeSecs < MIN_EVENT_SECS ? 'gap' : 'noise',
+        start: cursor,
+        end: run.end,
+      })
+    }
   }
   return out
 }

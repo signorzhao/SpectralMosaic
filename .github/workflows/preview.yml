@@ -41,6 +41,8 @@ jobs:
         run: |
           ./node_modules/.bin/esbuild src/audio/referenceAnalysis.test.ts --bundle --platform=node --format=esm --outfile=/tmp/reference-analysis-test.mjs
           node /tmp/reference-analysis-test.mjs
+          ./node_modules/.bin/esbuild src/audio/grainSelection.test.ts --bundle --platform=node --format=esm --outfile=/tmp/grain-selection-test.mjs
+          node /tmp/grain-selection-test.mjs
 
       - name: Production build
         run: npm run build

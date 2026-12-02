@@ -12,6 +12,7 @@
 
 import type { Slice, SourceMatrix, ReferenceAnalysis, AppParams } from '../types'
 import type { AutomationData } from '../components/ReferenceEditor'
+import { attackPoolForBand, grainStartOffset, pickImpactSlice } from './grainSelection'
 
 // ============ 常量 ============
 
@@ -287,6 +288,11 @@ function findNearestSlice(pool: Slice[], targetPitch: number): { slice: Slice | 
  * 根据参数选择素材池
  * tonalMix: 0.0 = 纯 Noise, 0.5 = 混合, 1.0 = 纯 Tonal
  */
+function bandPool(matrix: SourceMatrix, band: 'low' | 'mid' | 'high', tonal: boolean): Slice[] {
+  const key = `${band}${tonal ? 'Tonal' : 'Noise'}` as keyof SourceMatrix
+  return matrix[key] as Slice[]
+}
+
 function selectPool(
   matrix: SourceMatrix,
   band: 'low' | 'mid' | 'high',
@@ -514,9 +520,8 @@ function playGrain(
   }
   gainNode.connect(destination)
   
-  // 随机起始偏移（避免梳状滤波）
-  const maxOffset = Math.max(0, bufferDuration - duration)
-  const randomOffset = maxOffset > 0 ? Math.random() * maxOffset * 0.5 : 0
+  // 冲击从切片开头播，纹理仍随机偏移，避开梳状滤波。
+  const randomOffset = grainStartOffset(isImpact, bufferDuration, duration, Math.random())
   
   source.start(startTime, randomOffset, duration + 0.05)
   
@@ -661,10 +666,13 @@ function scheduleGrains(
       }
     }
     
-    // Impact Click 层
+    // Impact Click 层。主颗粒负责起音，这一层只加很轻的高频。
     if (nearImpact && params.impactBoost > 0) {
-      const clickPool = matrix.highNoise.length > 0 ? matrix.highNoise : matrix.highTonal
-      const clickSlice = pickRandomSlice(clickPool)
+      const clickAttack = attackPoolForBand(matrix.highNoise, matrix.highTonal)
+      const clickPool = clickAttack.length > 0
+        ? clickAttack
+        : (matrix.highNoise.length > 0 ? matrix.highNoise : matrix.highTonal)
+      const clickSlice = clickAttack.length > 0 ? pickImpactSlice(clickPool) : pickRandomSlice(clickPool)
       
       if (clickSlice) {
         const clickGain = 0.4 * (params.impactBoost / 100)
@@ -713,7 +721,10 @@ function scheduleGrains(
       // 留白：太弱的跳过
       if (gain < 0.03) continue
       
-      const pool = selectPool(matrix, band, params.tonalMix)
+      const attackPool = nearImpact
+        ? attackPoolForBand(bandPool(matrix, band, false), bandPool(matrix, band, true))
+        : []
+      const pool = attackPool.length > 0 ? attackPool : selectPool(matrix, band, params.tonalMix)
       
       // 使用智能密度
       const numGrains = Math.min(2, Math.max(1, Math.round(expandedBandEnergy * smartDensity)))
@@ -724,8 +735,12 @@ function scheduleGrains(
         
         // ========================================================
         // 分支逻辑：根据开关决定行为 (核心隔离)
+        // 冲击窗口优先有起音的切片，不再均匀抽频段池。
         // ========================================================
-        if (params.enablePitchSequence && refPitch.pitch > 0 && refPitch.confidence > 0.3) {
+        if (attackPool.length > 0) {
+          slice = pickImpactSlice(attackPool)
+          sequenceRate = 1.0
+        } else if (params.enablePitchSequence && refPitch.pitch > 0 && refPitch.confidence > 0.3) {
           // ===== 模式 A: 音高序列模式 (Linear Mode) =====
           // 使用最近邻搜索找到音高最接近的切片
           const result = findNearestSlice(pool, refPitch.pitch)

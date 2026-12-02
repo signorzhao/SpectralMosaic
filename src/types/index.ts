@@ -41,6 +41,8 @@ export interface Slice {
   isTonal: boolean  // true=Tonal, false=Noise
   category: SliceCategory
   rmsEnergy: number
+  /** 0 = 能量不靠前，1 = 开头约 30ms 明显更响。旧切片可以没有这个字段。 */
+  attackScore?: number
   duration: number
   startTime: number
   endTime: number

@@ -308,6 +308,15 @@ pub fn segment_events(
     let mut runs = run_length(&classes);
     runs = bridge_gaps(runs, frame_secs, params.bridge_gap_secs);
     runs = merge_same(runs);
+    // 密连击先按峰值拆开，再让超长的单次连续瞬态改记成纹理。
+    runs = split_long_impacts(
+        runs,
+        transient,
+        frame_secs,
+        params.impact_max_secs,
+        params.min_event_secs,
+    );
+    runs = merge_same(runs);
     reclassify_long_impacts(&mut runs, frame_secs, params.impact_max_secs);
     runs = merge_same(runs);
     runs = absorb_short(runs, frame_secs, params.min_event_secs);
@@ -345,6 +354,7 @@ enum FrameClass {
     Noise,
 }
 
+#[derive(Clone, Copy)]
 struct Run {
     class: FrameClass,
     start: usize,
@@ -404,6 +414,180 @@ fn merge_same(runs: Vec<Run>) -> Vec<Run> {
     out
 }
 
+const PEAK_FRACTION: f32 = 0.45;
+const VALLEY_RATIO: f32 = 0.72;
+const MIN_PEAK_SEPARATION: usize = 3;
+
+fn find_roll_peaks(transient: &[f32], start: usize, end: usize) -> Vec<usize> {
+    if end.saturating_sub(start) < 3 {
+        return Vec::new();
+    }
+    let mut max = 0.0f32;
+    for value in transient.iter().take(end).skip(start) {
+        max = max.max(*value);
+    }
+    if max <= 1e-8 {
+        return Vec::new();
+    }
+    let floor = max * PEAK_FRACTION;
+    let mut raw = Vec::new();
+    for i in start..end {
+        let value = transient[i];
+        if value < floor {
+            continue;
+        }
+        let prev = if i > start { transient[i - 1] } else { -1.0 };
+        let next = if i + 1 < end { transient[i + 1] } else { -1.0 };
+        let is_peak = if i == start {
+            value > next
+        } else if i + 1 == end {
+            value > prev
+        } else {
+            value > prev && value >= next
+        };
+        if is_peak {
+            raw.push(i);
+        }
+    }
+    let mut accepted = Vec::new();
+    for peak in raw {
+        if let Some(&last) = accepted.last() {
+            if peak - last < MIN_PEAK_SEPARATION {
+                if transient[peak] > transient[last] {
+                    *accepted.last_mut().unwrap() = peak;
+                }
+                continue;
+            }
+            let mut valley = f32::INFINITY;
+            for value in transient.iter().take(peak).skip(last + 1) {
+                valley = valley.min(*value);
+            }
+            let limit = VALLEY_RATIO * transient[last].min(transient[peak]);
+            if valley <= limit {
+                accepted.push(peak);
+            } else if transient[peak] > transient[last] {
+                *accepted.last_mut().unwrap() = peak;
+            }
+        } else {
+            accepted.push(peak);
+        }
+    }
+    accepted
+}
+
+fn valley_index(transient: &[f32], left_peak: usize, right_peak: usize) -> usize {
+    let mut at = left_peak + 1;
+    let mut best = transient[at];
+    for i in (left_peak + 1)..right_peak {
+        if transient[i] < best {
+            best = transient[i];
+            at = i;
+        }
+    }
+    at
+}
+
+/// 一段超长 impact 里如果有多个明显峰值，按峰拆开；平坦的长瞬态不动。
+fn split_long_impacts(
+    runs: Vec<Run>,
+    transient: &[f32],
+    frame_secs: f32,
+    impact_max_secs: f32,
+    min_event_secs: f32,
+) -> Vec<Run> {
+    let mut out = Vec::new();
+    let max_frames = ((impact_max_secs / frame_secs).floor() as usize).max(1);
+    let half = (max_frames / 2).max(1);
+    for run in runs {
+        let dur = (run.end - run.start) as f32 * frame_secs;
+        if run.class != FrameClass::Impact || dur <= impact_max_secs {
+            out.push(run);
+            continue;
+        }
+        let peaks = find_roll_peaks(transient, run.start, run.end);
+        if peaks.len() < 2 {
+            out.push(run);
+            continue;
+        }
+        let mut windows = Vec::new();
+        for (p, &peak) in peaks.iter().enumerate() {
+            let left_limit = if p == 0 {
+                run.start
+            } else {
+                valley_index(transient, peaks[p - 1], peak) + 1
+            };
+            let right_limit = if p + 1 == peaks.len() {
+                run.end
+            } else {
+                valley_index(transient, peak, peaks[p + 1])
+            };
+            let mut left = left_limit.max(peak.saturating_sub(half));
+            let mut right = right_limit.min(left + max_frames);
+            if peak >= right {
+                right = right_limit.min(peak + 1);
+                left = left_limit.max(right.saturating_sub(max_frames));
+            }
+            if right > left {
+                windows.push((left, right));
+            }
+        }
+        let mut cursor = run.start;
+        for (start, end) in windows {
+            let mut start = start;
+            let end = end;
+            if start < cursor {
+                start = cursor;
+            }
+            if out
+                .last()
+                .is_some_and(|prev: &Run| prev.class == FrameClass::Impact)
+                && start <= cursor
+                && end > cursor + 1
+            {
+                out.push(Run {
+                    class: FrameClass::Gap,
+                    start: cursor,
+                    end: cursor + 1,
+                });
+                start = cursor + 1;
+            }
+            if start > cursor {
+                let hole_secs = (start - cursor) as f32 * frame_secs;
+                out.push(Run {
+                    class: if hole_secs < min_event_secs {
+                        FrameClass::Gap
+                    } else {
+                        FrameClass::Noise
+                    },
+                    start: cursor,
+                    end: start,
+                });
+            }
+            if end > start {
+                out.push(Run {
+                    class: FrameClass::Impact,
+                    start,
+                    end,
+                });
+                cursor = end;
+            }
+        }
+        if cursor < run.end {
+            let hole_secs = (run.end - cursor) as f32 * frame_secs;
+            out.push(Run {
+                class: if hole_secs < min_event_secs {
+                    FrameClass::Gap
+                } else {
+                    FrameClass::Noise
+                },
+                start: cursor,
+                end: run.end,
+            });
+        }
+    }
+    out
+}
+
 fn reclassify_long_impacts(runs: &mut [Run], frame_secs: f32, impact_max_secs: f32) {
     for run in runs {
         let dur = (run.end - run.start) as f32 * frame_secs;
@@ -415,26 +599,42 @@ fn reclassify_long_impacts(runs: &mut [Run], frame_secs: f32, impact_max_secs: f
 
 fn absorb_short(runs: Vec<Run>, frame_secs: f32, min_event_secs: f32) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
-    for run in runs {
+    for (i, run) in runs.iter().enumerate() {
         let dur = (run.end - run.start) as f32 * frame_secs;
         let short = run.class != FrameClass::Impact && dur < min_event_secs;
+        let next = runs.get(i + 1);
+        let earlier_is_impact = out.len() >= 2
+            && out[out.len() - 2].class == FrameClass::Impact
+            && out[out.len() - 2].end == out[out.len() - 1].start;
         if let Some(prev) = out.last_mut() {
             if prev.end == run.start {
                 if short {
-                    prev.end = run.end;
-                    continue;
-                }
-                let prev_dur = (prev.end - prev.start) as f32 * frame_secs;
-                let prev_short = prev.class != FrameClass::Impact && prev_dur < min_event_secs;
-                if prev_short {
-                    let start = prev.start;
-                    *prev = run;
-                    prev.start = start;
-                    continue;
+                    // 两次冲击之间的短间隔要留下来，否则 merge 会把一轮连击粘成一段。
+                    let bridges_impacts = prev.class == FrameClass::Impact
+                        && next.is_some_and(|next| {
+                            next.class == FrameClass::Impact && next.start == run.end
+                        });
+                    if !bridges_impacts {
+                        prev.end = run.end;
+                        continue;
+                    }
+                } else {
+                    let prev_dur = (prev.end - prev.start) as f32 * frame_secs;
+                    let prev_short = prev.class != FrameClass::Impact && prev_dur < min_event_secs;
+                    if prev_short {
+                        // 不要把下一次冲击往回吞掉峰值之间留下的间隔。
+                        let bridges_impacts = earlier_is_impact && run.class == FrameClass::Impact;
+                        if !bridges_impacts {
+                            let start = prev.start;
+                            *prev = *run;
+                            prev.start = start;
+                            continue;
+                        }
+                    }
                 }
             }
         }
-        out.push(run);
+        out.push(*run);
     }
     out
 }
@@ -743,6 +943,72 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| event.kind == ReferenceEventKind::NoiseTexture));
+    }
+
+    #[test]
+    fn dense_roll_stays_separate_impacts() {
+        let n = 48;
+        let mut transient = vec![0.55f32; n];
+        for peak in [3usize, 16, 29, 42] {
+            transient[peak] = 1.0;
+            if peak > 0 {
+                transient[peak - 1] = 0.8;
+            }
+            if peak + 1 < n {
+                transient[peak + 1] = 0.8;
+            }
+        }
+        for valley in [9usize, 22, 35] {
+            transient[valley] = 0.4;
+        }
+        let events = segment_events(
+            &transient,
+            &vec![0.0; n],
+            &vec![0.0; n],
+            &vec![0.1; n],
+            None,
+            44100.0,
+            512,
+            &SegmentationParams::default(),
+        );
+        let impacts: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == ReferenceEventKind::Impact)
+            .collect();
+        assert!(
+            impacts.len() >= 3,
+            "roll collapsed to {} impacts / {:?}",
+            impacts.len(),
+            events
+                .iter()
+                .map(|event| (event.kind, event.start, event.end))
+                .collect::<Vec<_>>()
+        );
+        for impact in &impacts {
+            assert!(impact.end - impact.start <= 0.18 + 1e-3);
+        }
+    }
+
+    #[test]
+    fn shallow_ripple_on_a_long_transient_stays_texture() {
+        let n = 40;
+        let mut transient = vec![1.0f32; n];
+        for i in (7..n).step_by(8) {
+            transient[i] = 0.95;
+        }
+        let events = segment_events(
+            &transient,
+            &vec![0.0; n],
+            &vec![0.0; n],
+            &vec![0.1; n],
+            None,
+            44100.0,
+            512,
+            &SegmentationParams::default(),
+        );
+        assert!(events
+            .iter()
+            .all(|event| event.kind != ReferenceEventKind::Impact));
     }
 
     #[test]

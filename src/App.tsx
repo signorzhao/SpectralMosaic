@@ -47,6 +47,7 @@ import {
   clearAllData,
 } from './store/audioStorage'
 import { SimpleTrainer } from './audio/SimpleTrainer'
+import { measureBufferAttackScore } from './audio/grainSelection'
 
 // ============ 辅助函数：音频分析 ============
 
@@ -713,6 +714,7 @@ export default function App() {
                 isTonal,
                 category: getCategoryKey(band, isTonal),
                 rmsEnergy: 0.5,
+                attackScore: measureBufferAttackScore(buffer),
                 duration: buffer.duration,
                 startTime: 0,
                 endTime: buffer.duration,
@@ -975,6 +977,7 @@ export default function App() {
             isTonal,
             category: getCategoryKey(band, isTonal),
             rmsEnergy: rms,
+            attackScore: measureBufferAttackScore(sliceBuffer),
             duration: sliceBuffer.duration,
             startTime: pos.start,
             endTime: pos.end,
@@ -1059,6 +1062,7 @@ export default function App() {
         isTonal,
         category: getCategoryKey(band, isTonal),
         rmsEnergy: rms,
+        attackScore: measureBufferAttackScore(sliceBuffer),
         duration: sliceBuffer.duration,
         startTime: pos.start,
         endTime: pos.end,

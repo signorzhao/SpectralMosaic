@@ -130,6 +130,47 @@ function checkCrafted() {
   }
 }
 
+function checkDenseRollStaysImpacts() {
+  const n = 48
+  const transientEnergy = new Float32Array(n).fill(0.55)
+  for (const peak of [3, 16, 29, 42]) {
+    transientEnergy[peak] = 1
+    if (peak > 0) transientEnergy[peak - 1] = 0.8
+    if (peak + 1 < n) transientEnergy[peak + 1] = 0.8
+  }
+  for (const valley of [9, 22, 35]) transientEnergy[valley] = 0.4
+  const events = segmentReferenceEvents({
+    transientEnergy,
+    tonalEnergy: new Float32Array(n),
+    noiseEnergy: new Float32Array(n),
+    frameFlux: new Float32Array(n).fill(0.1),
+    sampleRate: 44100,
+    hopSize: 512,
+    frameCount: n,
+  })
+  const impacts = events.filter(event => event.kind === 'impact')
+  assert(impacts.length >= 3, `roll collapsed to ${impacts.map(event => event.kind).join(',')}`)
+  for (const impact of impacts) {
+    assert(impact.end - impact.start <= 0.18 + 1e-3, `impact longer than 180ms: ${impact.end - impact.start}`)
+  }
+}
+
+function checkShallowRippleStaysTexture() {
+  const n = 40
+  const transientEnergy = new Float32Array(n).fill(1)
+  for (let i = 7; i < n; i += 8) transientEnergy[i] = 0.95
+  const events = segmentReferenceEvents({
+    transientEnergy,
+    tonalEnergy: new Float32Array(n),
+    noiseEnergy: new Float32Array(n),
+    frameFlux: new Float32Array(n).fill(0.1),
+    sampleRate: 44100,
+    hopSize: 512,
+    frameCount: n,
+  })
+  assert(events.every(event => event.kind !== 'impact'), 'shallow ripple became impacts')
+}
+
 function checkLongTransientIsTexture() {
   const n = 40
   const events = segmentReferenceEvents({
@@ -239,6 +280,8 @@ checkImpulses()
 checkNoise()
 checkSilence()
 checkCrafted()
+checkDenseRollStaysImpacts()
+checkShallowRippleStaysTexture()
 checkLongTransientIsTexture()
 checkGate()
 checkImpactTimesFollowEvents()
