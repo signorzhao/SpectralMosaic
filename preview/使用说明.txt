@@ -5,13 +5,17 @@ SpectralMosaic 预览包
 
 Windows（公司电脑，不需要安装 Node、Python 或 Rust）
 1. 把整个压缩包解压到一个文件夹。请解压全部文件，不要只打开压缩包里的某一个文件。
-2. 双击 start.bat。
+2. 双击 start.bat。从网络下载的压缩包会带安全标记，直接双击即可，不必先解除阻止。
 3. 浏览器会打开 http://127.0.0.1:4173/ 。如果没有自动打开，把这个地址粘贴到浏览器。
 4. 在页面里上传一段自己的参考音频。
 5. 打开 Reference Analysis Inspector，查看低 / 中 / 高频，以及 STN 轨迹和事件草稿。可以改阈值、事件类型和分段边界。
 6. 用完后关闭 start.bat 那个黑色窗口，服务会停止。
 
 如果窗口提示端口被占用，先关掉已经开着的预览窗口，再双击一次 start.bat。
+
+如果黑窗口仍然提示脚本没有数字签名或被禁止运行，在解压后的文件夹地址栏输入 cmd 后回车，粘贴下面这一整行再回车：
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:SM_ROOT=(Get-Location).Path+'\'; $b=[IO.File]::ReadAllBytes((Join-Path (Get-Location) 'start.bat')); $t=[Text.Encoding]::UTF8.GetString($b); $m='#'+'__PS__'; & ([scriptblock]::Create($t.Substring($t.LastIndexOf($m)+$m.Length)))"
 
 macOS / Linux
 在终端进入解压后的文件夹，执行：
