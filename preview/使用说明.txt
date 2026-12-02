@@ -1,0 +1,20 @@
+SpectralMosaic 预览包
+
+不要直接双击 index.html，也不要在地址栏用 file:// 打开它。
+这个页面使用 ES Module 和 WebAssembly，浏览器只允许通过 HTTP 加载。
+
+Windows（公司电脑，不需要安装 Node、Python 或 Rust）
+1. 把整个压缩包解压到一个文件夹。请解压全部文件，不要只打开压缩包里的某一个文件。
+2. 双击 start.bat。
+3. 浏览器会打开 http://127.0.0.1:4173/ 。如果没有自动打开，把这个地址粘贴到浏览器。
+4. 在页面里上传一段自己的参考音频。
+5. 打开 Reference Analysis Inspector，查看低 / 中 / 高频，以及 STN 轨迹和事件草稿。可以改阈值、事件类型和分段边界。
+6. 用完后关闭 start.bat 那个黑色窗口，服务会停止。
+
+如果窗口提示端口被占用，先关掉已经开着的预览窗口，再双击一次 start.bat。
+
+macOS / Linux
+在终端进入解压后的文件夹，执行：
+  chmod +x start.sh
+  ./start.sh
+需要系统自带的 python3。然后打开 http://127.0.0.1:4173/ 。

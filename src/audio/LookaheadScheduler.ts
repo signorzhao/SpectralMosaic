@@ -218,8 +218,8 @@ export class LookaheadScheduler {
    */
   async renderOffline(
     duration: number,
-    sampleRate: number,
-    handler: InstructionHandler
+    _sampleRate: number,
+    _handler: InstructionHandler
   ): Promise<ScheduledInstruction[]> {
     const allInstructions: ScheduledInstruction[] = []
     

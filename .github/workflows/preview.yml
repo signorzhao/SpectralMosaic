@@ -1,0 +1,56 @@
+name: preview
+
+on:
+  push:
+    branches:
+      - cursor/reference-stn-events-8067
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Rust tests
+        working-directory: core
+        run: cargo test
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: TypeScript analysis tests
+        run: |
+          ./node_modules/.bin/esbuild src/audio/referenceAnalysis.test.ts --bundle --platform=node --format=esm --outfile=/tmp/reference-analysis-test.mjs
+          node /tmp/reference-analysis-test.mjs
+
+      - name: Production build
+        run: npm run build
+
+      - name: Package preview zip
+        run: bash scripts/package-preview.sh
+
+      - name: Upload preview zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: spectral-mosaic-preview
+          path: SpectralMosaic-preview.zip
+          if-no-files-found: error

@@ -80,13 +80,6 @@ function normalizeFeatures4D(
   }
 }
 
-// 兼容旧代码的 2D 版本
-function normalizeFeatures(flatness: number, variance: number): { x1: number; x2: number } {
-  const x1 = flatness
-  const x2 = Math.min(1, Math.log10(variance + 1) / 6.0)
-  return { x1, x2 }
-}
-
 export function CorpusInspector({ 
   matrix, 
   audioContext, 
@@ -653,7 +646,7 @@ export function CorpusInspector({
   const warningCount = Object.entries(matrix).reduce((sum, [key, arr]) => {
     const isTonal = key.includes('Tonal')
     const threshold = isTonal ? TONAL_MIN_DURATION : NOISE_MIN_DURATION
-    return sum + arr.filter(s => s.duration < threshold).length
+    return sum + arr.filter((s: Slice) => s.duration < threshold).length
   }, 0)
 
   // 反馈统计

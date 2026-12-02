@@ -124,7 +124,6 @@ export const ReferenceEditor: React.FC<ReferenceEditorProps> = ({
     
     const rect = canvasRef.current.getBoundingClientRect()
     const canvasWidth = canvasRef.current.width
-    const canvasHeight = canvasRef.current.height
     
     // 计算帧索引
     const relativeX = (x - rect.left) / rect.width
