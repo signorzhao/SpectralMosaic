@@ -5,11 +5,12 @@
 
 use wasm_bindgen::prelude::*;
 
-pub mod utils;
-pub mod memory;
 pub mod analyzer;
 pub mod corpus;
 pub mod engine;
+pub mod memory;
+pub mod stn;
+pub mod utils;
 
 // 当 panic 发生时，将错误信息打印到浏览器控制台
 #[wasm_bindgen(start)]

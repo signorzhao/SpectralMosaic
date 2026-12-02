@@ -13,7 +13,13 @@ import { SlicePreview } from './components/SlicePreview'
 import { CorpusInspector } from './components/CorpusInspector'
 import { ReferenceEditor, AutomationData } from './components/ReferenceEditor'
 import {
+  analyzeReference,
+  applyReferenceEvents,
+  segmentReferenceEvents,
+} from './audio/referenceAnalysis'
+import {
   ReferenceAnalysis,
+  ReferenceEvent,
   SourceMatrix as SourceMatrixType,
   createEmptyMatrix,
   getMatrixStats,
@@ -21,6 +27,8 @@ import {
   DEFAULT_PARAMS,
   Slice,
   FREQUENCY_BANDS,
+  SegmentationThresholds,
+  DEFAULT_SEGMENTATION,
   getCategoryKey,
 } from './types'
 import {
@@ -39,6 +47,7 @@ import {
   clearAllData,
 } from './store/audioStorage'
 import { SimpleTrainer } from './audio/SimpleTrainer'
+import { measureBufferAttackScore } from './audio/grainSelection'
 
 // ============ 辅助函数：音频分析 ============
 
@@ -469,12 +478,6 @@ function classifyTonalNoise(
   }
 }
 
-// 保留旧函数名以保持兼容性
-function calculateZCRVariance(buffer: AudioBuffer): number {
-  const { zcrVariance } = classifyTonalNoise(buffer)
-  return zcrVariance
-}
-
 function calculateRMS(buffer: AudioBuffer): number {
   const data = buffer.getChannelData(0)
   let sum = 0
@@ -562,295 +565,6 @@ function extractSliceBuffer(
   return sliceBuffer
 }
 
-// ============ 分析参考音频 ============
-
-/**
- * 简化 DFT - 只计算需要的频率 bin 的幅度
- * 使用 Goertzel 算法的变体，比完整 FFT 更适合选择性频率分析
- */
-function computeBandEnergies(
-  segment: Float32Array,
-  sampleRate: number,
-  fftSize: number
-): { low: number; mid: number; high: number } {
-  // 频率边界（硬切）
-  const LOW_CUTOFF = 250    // 0 - 250Hz
-  const MID_CUTOFF = 2500   // 250 - 2500Hz
-  // HIGH: 2500Hz+
-  
-  // 计算频率 bin 边界
-  const binWidth = sampleRate / fftSize
-  const lowBinEnd = Math.floor(LOW_CUTOFF / binWidth)
-  const midBinEnd = Math.floor(MID_CUTOFF / binWidth)
-  const nyquist = fftSize / 2
-  
-  let lowSum = 0
-  let midSum = 0
-  let highSum = 0
-  
-  // 对每个频率 bin 计算能量（使用 DFT 公式）
-  // 为了性能，我们跳过一些 bin（每 2 个取 1 个）
-  const step = 2
-  
-  for (let k = 1; k < nyquist; k += step) {
-    // 计算第 k 个 bin 的幅度 (Goertzel-like)
-    let re = 0
-    let im = 0
-    const omega = (2 * Math.PI * k) / fftSize
-    
-    // 只采样部分点以提高性能
-    const sampleStep = 4
-    for (let n = 0; n < segment.length; n += sampleStep) {
-      const angle = omega * n
-      re += segment[n] * Math.cos(angle)
-      im -= segment[n] * Math.sin(angle)
-    }
-    
-    // 补偿采样步长
-    re *= sampleStep
-    im *= sampleStep
-    
-    const magnitude = Math.sqrt(re * re + im * im)
-    
-    // 分配到对应频段（绝对独立，硬切）
-    if (k <= lowBinEnd) {
-      lowSum += magnitude * magnitude
-    } else if (k <= midBinEnd) {
-      midSum += magnitude * magnitude
-    } else {
-      highSum += magnitude * magnitude
-    }
-  }
-  
-  // 补偿步长采样
-  lowSum *= step
-  midSum *= step
-  highSum *= step
-  
-  return {
-    low: Math.sqrt(lowSum) / fftSize,
-    mid: Math.sqrt(midSum) / fftSize,
-    high: Math.sqrt(highSum) / fftSize
-  }
-}
-
-function analyzeReference(
-  buffer: AudioBuffer,
-  sensitivity: number
-): ReferenceAnalysis {
-  const data = buffer.getChannelData(0)
-  const sampleRate = buffer.sampleRate
-  const hopSize = 512
-  const fftSize = 1024  // 减小 FFT 大小以提高性能
-  const frameCount = Math.floor(data.length / hopSize)
-  
-  const lowEnergy = new Float32Array(frameCount)
-  const midEnergy = new Float32Array(frameCount)
-  const highEnergy = new Float32Array(frameCount)
-  const globalEnvelope = new Float32Array(frameCount)
-  
-  // 汉宁窗
-  const window = new Float32Array(fftSize)
-  for (let i = 0; i < fftSize; i++) {
-    window[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / fftSize))
-  }
-  
-  // 临时缓冲区
-  const segment = new Float32Array(fftSize)
-  
-  // 逐帧 FFT 分析 - 真正独立的频段能量
-  for (let frame = 0; frame < frameCount; frame++) {
-    const start = frame * hopSize
-    
-    // 提取并加窗
-    let rms = 0
-    for (let i = 0; i < fftSize; i++) {
-      const idx = start + i
-      const sample = idx < data.length ? data[idx] : 0
-      segment[i] = sample * window[i]
-      rms += sample * sample
-    }
-    
-    rms = Math.sqrt(rms / fftSize)
-    globalEnvelope[frame] = rms
-    
-    // 计算三频段能量（FFT 硬分频）
-    const bands = computeBandEnergies(segment, sampleRate, fftSize)
-    
-    lowEnergy[frame] = bands.low
-    midEnergy[frame] = bands.mid
-    highEnergy[frame] = bands.high
-  }
-  
-  // 归一化（让三个频段在显示时有可比性）
-  let maxLow = 0, maxMid = 0, maxHigh = 0
-  for (let i = 0; i < frameCount; i++) {
-    if (lowEnergy[i] > maxLow) maxLow = lowEnergy[i]
-    if (midEnergy[i] > maxMid) maxMid = midEnergy[i]
-    if (highEnergy[i] > maxHigh) maxHigh = highEnergy[i]
-  }
-  
-  // 平滑处理（极速响应：attack 快，release 稍慢）
-  const attackCoef = 0.8   // 快速上升
-  const releaseCoef = 0.3  // 较慢下降
-  
-  let smoothLow = 0, smoothMid = 0, smoothHigh = 0
-  for (let i = 0; i < frameCount; i++) {
-    // Attack/Release 非对称平滑
-    const targetLow = lowEnergy[i]
-    const targetMid = midEnergy[i]
-    const targetHigh = highEnergy[i]
-    
-    smoothLow = targetLow > smoothLow 
-      ? smoothLow + (targetLow - smoothLow) * attackCoef 
-      : smoothLow + (targetLow - smoothLow) * releaseCoef
-    smoothMid = targetMid > smoothMid 
-      ? smoothMid + (targetMid - smoothMid) * attackCoef 
-      : smoothMid + (targetMid - smoothMid) * releaseCoef
-    smoothHigh = targetHigh > smoothHigh 
-      ? smoothHigh + (targetHigh - smoothHigh) * attackCoef 
-      : smoothHigh + (targetHigh - smoothHigh) * releaseCoef
-    
-    lowEnergy[i] = smoothLow
-    midEnergy[i] = smoothMid
-    highEnergy[i] = smoothHigh
-  }
-  
-  // 瞬态检测（基于总能量变化）
-  const impactIndices: number[] = []
-  const impactTimes: number[] = []
-  const threshold = 0.03 + (1 - sensitivity) * 0.12
-  const debounceFrames = Math.floor(sampleRate * 0.08 / hopSize)
-  
-  let lastImpact = -debounceFrames
-  
-  for (let i = 1; i < frameCount; i++) {
-    // 综合考虑三个频段的能量变化
-    const prevTotal = lowEnergy[i-1] + midEnergy[i-1] + highEnergy[i-1]
-    const currTotal = lowEnergy[i] + midEnergy[i] + highEnergy[i]
-    const derivative = currTotal - prevTotal
-    
-    if (derivative > threshold && i - lastImpact >= debounceFrames) {
-      impactIndices.push(i * hopSize)
-      impactTimes.push((i * hopSize) / sampleRate)
-      lastImpact = i
-    }
-  }
-  
-  // 调性分数
-  const zcrVariance = calculateZCRVariance(buffer)
-  const tonalityScore = 1 - Math.min(zcrVariance * 10, 1)
-  
-  // === 音高序列功能：逐帧音高检测 ===
-  // 使用较大的步长 (每 4 帧检测一次) 优化性能
-  const pitchCurve = new Float32Array(frameCount)
-  const pitchConfidence = new Float32Array(frameCount)
-  const pitchHopSize = 4  // 每 4 帧检测一次音高
-  const pitchWindowSize = Math.min(4096, Math.floor(sampleRate / 50) * 2)  // 至少能检测 50Hz
-  
-  for (let frame = 0; frame < frameCount; frame += pitchHopSize) {
-    const start = frame * hopSize
-    const end = Math.min(start + pitchWindowSize, data.length)
-    
-    if (end - start < 1024) {
-      // 窗口太短，使用频谱质心作为伪音高
-      pitchCurve[frame] = 0
-      pitchConfidence[frame] = 0
-    } else {
-      // 自相关检测音高
-      const minLag = Math.floor(sampleRate / 2000)  // 2000Hz
-      const maxLag = Math.min(Math.floor(sampleRate / 50), Math.floor((end - start) / 2))  // 50Hz
-      
-      let bestCorr = 0
-      let bestLag = 0
-      
-      for (let lag = minLag; lag < maxLag; lag += 2) {
-        let sum = 0
-        let sumSqA = 0
-        let sumSqB = 0
-        const checkLen = Math.min(end - start - lag, 2048)
-        
-        for (let i = 0; i < checkLen; i++) {
-          const a = data[start + i]
-          const b = data[start + i + lag]
-          sum += a * b
-          sumSqA += a * a
-          sumSqB += b * b
-        }
-        
-        if (sumSqA > 1e-6 && sumSqB > 1e-6) {
-          const normCorr = sum / (Math.sqrt(sumSqA) * Math.sqrt(sumSqB))
-          if (normCorr > bestCorr) {
-            bestCorr = normCorr
-            bestLag = lag
-          }
-        }
-      }
-      
-      if (bestCorr > 0.3 && bestLag > 0) {
-        const pitch = sampleRate / bestLag
-        if (pitch >= 50 && pitch <= 4000) {
-          pitchCurve[frame] = pitch
-          pitchConfidence[frame] = bestCorr
-        } else {
-          pitchCurve[frame] = 0
-          pitchConfidence[frame] = 0
-        }
-      } else {
-        pitchCurve[frame] = 0
-        pitchConfidence[frame] = 0
-      }
-    }
-    
-    // 填充跳过的帧（线性插值）
-    if (frame > 0 && pitchHopSize > 1) {
-      const prevFrame = Math.max(0, frame - pitchHopSize)
-      const prevPitch = pitchCurve[prevFrame]
-      const currPitch = pitchCurve[frame]
-      const prevConf = pitchConfidence[prevFrame]
-      const currConf = pitchConfidence[frame]
-      
-      for (let f = prevFrame + 1; f < frame; f++) {
-        const t = (f - prevFrame) / pitchHopSize
-        pitchCurve[f] = prevPitch + (currPitch - prevPitch) * t
-        pitchConfidence[f] = prevConf + (currConf - prevConf) * t
-      }
-    }
-  }
-  
-  // 填充最后几帧
-  const lastDetectedFrame = Math.floor((frameCount - 1) / pitchHopSize) * pitchHopSize
-  for (let f = lastDetectedFrame + 1; f < frameCount; f++) {
-    pitchCurve[f] = pitchCurve[lastDetectedFrame]
-    pitchConfidence[f] = pitchConfidence[lastDetectedFrame]
-  }
-  
-  console.log('[Analysis] FFT Band Analysis Complete:', {
-    frames: frameCount,
-    maxLow: maxLow.toFixed(4),
-    maxMid: maxMid.toFixed(4),
-    maxHigh: maxHigh.toFixed(4),
-    impacts: impactTimes.length,
-    pitchFramesDetected: pitchCurve.filter(p => p > 0).length
-  })
-  
-  return {
-    duration: buffer.duration,
-    sampleRate,
-    frameCount,
-    hopSize,
-    lowEnergy,
-    midEnergy,
-    highEnergy,
-    globalEnvelope,
-    impactIndices,
-    impactTimes,
-    tonalityScore,
-    pitchCurve,
-    pitchConfidence,
-  }
-}
-
 // ============ 主应用组件 ============
 
 export default function App() {
@@ -863,7 +577,9 @@ export default function App() {
   const [referenceBuffer, setReferenceBuffer] = useState<AudioBuffer | null>(null)
   const [referenceName, setReferenceName] = useState<string | null>(null)
   const [analysis, setAnalysis] = useState<ReferenceAnalysis | null>(null)
+  // Visualizer 的灵敏度只过滤画出的冲击标记，不再重跑分析，避免清掉事件草稿。
   const [impactSensitivity, setImpactSensitivity] = useState(0.5)
+  const [segmentation, setSegmentation] = useState<SegmentationThresholds>(DEFAULT_SEGMENTATION)
   
   // 素材矩阵
   const [matrix, setMatrix] = useState<SourceMatrixType>(createEmptyMatrix())
@@ -940,7 +656,7 @@ export default function App() {
             const buffer = await ctx.decodeAudioData(savedReference.arrayBuffer.slice(0))
             setReferenceBuffer(buffer)
             setReferenceName(savedReference.name)
-            const result = analyzeReference(buffer, impactSensitivity)
+            const result = analyzeReference(buffer)
             setAnalysis(result)
           }
         } catch (refError) {
@@ -998,6 +714,7 @@ export default function App() {
                 isTonal,
                 category: getCategoryKey(band, isTonal),
                 rmsEnergy: 0.5,
+                attackScore: measureBufferAttackScore(buffer),
                 duration: buffer.duration,
                 startTime: 0,
                 endTime: buffer.duration,
@@ -1056,22 +773,26 @@ export default function App() {
       const buffer = await audioContext.decodeAudioData(arrayBuffer)
       setReferenceBuffer(buffer)
       
-      const result = analyzeReference(buffer, impactSensitivity)
+      const result = analyzeReference(buffer, segmentation)
       setAnalysis(result)
     } catch (error) {
       console.error('Failed to load reference:', error)
     } finally {
       setIsAnalyzing(false)
     }
-  }, [audioContext, impactSensitivity])
-  
-  // 灵敏度变化时重新分析
-  useEffect(() => {
-    if (referenceBuffer && !isAnalyzing) {
-      const result = analyzeReference(referenceBuffer, impactSensitivity)
-      setAnalysis(result)
-    }
-  }, [impactSensitivity])
+  }, [audioContext, segmentation])
+
+  const handleSegmentationChange = useCallback((next: SegmentationThresholds) => {
+    setSegmentation(next)
+    setAnalysis(prev => {
+      if (!prev) return prev
+      return applyReferenceEvents(prev, segmentReferenceEvents(prev, next))
+    })
+  }, [])
+
+  const handleEventsChange = useCallback((events: ReferenceEvent[]) => {
+    setAnalysis(prev => prev ? applyReferenceEvents(prev, events) : prev)
+  }, [])
   
   const handleClearReference = useCallback(() => {
     // 停止播放
@@ -1256,6 +977,7 @@ export default function App() {
             isTonal,
             category: getCategoryKey(band, isTonal),
             rmsEnergy: rms,
+            attackScore: measureBufferAttackScore(sliceBuffer),
             duration: sliceBuffer.duration,
             startTime: pos.start,
             endTime: pos.end,
@@ -1340,6 +1062,7 @@ export default function App() {
         isTonal,
         category: getCategoryKey(band, isTonal),
         rmsEnergy: rms,
+        attackScore: measureBufferAttackScore(sliceBuffer),
         duration: sliceBuffer.duration,
         startTime: pos.start,
         endTime: pos.end,
@@ -1663,7 +1386,7 @@ export default function App() {
                 </h2>
                 {analysis && (
                   <span className="text-xs text-zinc-500">
-                    {analysis.duration.toFixed(2)}s · {analysis.sampleRate}Hz · {analysis.impactTimes.length} impacts
+                    {analysis.duration.toFixed(2)}s · {analysis.sampleRate}Hz · {analysis.events.length} 段事件 · {analysis.impactTimes.length} 次冲击
                   </span>
                 )}
               </div>
@@ -1752,6 +1475,9 @@ export default function App() {
                         currentTime={isPlayingReference ? refPlayTime : currentTime}
                         automation={automation}
                         onAutomationChange={setAutomation}
+                        segmentation={segmentation}
+                        onSegmentationChange={handleSegmentationChange}
+                        onEventsChange={handleEventsChange}
                       />
                     </div>
                   )}

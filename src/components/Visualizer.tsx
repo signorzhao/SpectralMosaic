@@ -29,9 +29,7 @@ export function Visualizer({
   const getVisibleImpacts = useCallback(() => {
     if (!analysis) return []
     
-    // 灵敏度越高，显示越多的 impact
-    // 这里简化处理：根据灵敏度过滤 impact
-    const threshold = 1 - impactSensitivity
+    // 灵敏度越高，显示越多的 impact（按序号比例过滤）
     return analysis.impactTimes.filter((_, idx) => {
       // 假设 impactIndices 按强度排序，取前 N%
       return idx / analysis.impactTimes.length <= impactSensitivity

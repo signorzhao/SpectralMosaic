@@ -5,6 +5,7 @@ node_modules/
 # Build outputs
 dist/
 src/wasm-lib/
+SpectralMosaic-preview.zip
 
 # Rust build
 core/target/
@@ -32,4 +33,5 @@ npm-debug.log*
 
 # Cache
 .cache/
+*.tsbuildinfo
 .parcel-cache/

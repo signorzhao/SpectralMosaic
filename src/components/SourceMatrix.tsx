@@ -10,8 +10,6 @@ import {
   SourceMatrix as SourceMatrixType, 
   MatrixStats, 
   SliceCategory,
-  FREQUENCY_BANDS,
-  ZCR_VARIANCE_THRESHOLD 
 } from '../types'
 
 interface SourceMatrixProps {
@@ -159,7 +157,7 @@ function MatrixCell({
 }
 
 export function SourceMatrix({
-  matrix,
+  matrix: _matrix,
   stats,
   isProcessing,
   processingMessage,

@@ -12,6 +12,7 @@
 
 import type { Slice, SourceMatrix, ReferenceAnalysis, AppParams } from '../types'
 import type { AutomationData } from '../components/ReferenceEditor'
+import { attackPoolForBand, grainStartOffset, pickImpactSlice } from './grainSelection'
 
 // ============ 常量 ============
 
@@ -157,6 +158,17 @@ function getSpectralFlux(
  * 检查是否在瞬态点附近
  * 支持用户设定的瞬态阈值（过滤弱瞬态）
  */
+/** 当前时间落在哪一段参考事件上。没有事件时返回 null，调度退回能量曲线。 */
+function findEventAt(analysis: ReferenceAnalysis, time: number) {
+  const events = analysis.events
+  if (!events || events.length === 0) return null
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+    if (time >= event.start && time < event.end) return event
+  }
+  return null
+}
+
 function isNearImpact(
   analysis: ReferenceAnalysis, 
   time: number, 
@@ -276,6 +288,11 @@ function findNearestSlice(pool: Slice[], targetPitch: number): { slice: Slice | 
  * 根据参数选择素材池
  * tonalMix: 0.0 = 纯 Noise, 0.5 = 混合, 1.0 = 纯 Tonal
  */
+function bandPool(matrix: SourceMatrix, band: 'low' | 'mid' | 'high', tonal: boolean): Slice[] {
+  const key = `${band}${tonal ? 'Tonal' : 'Noise'}` as keyof SourceMatrix
+  return matrix[key] as Slice[]
+}
+
 function selectPool(
   matrix: SourceMatrix,
   band: 'low' | 'mid' | 'high',
@@ -503,9 +520,8 @@ function playGrain(
   }
   gainNode.connect(destination)
   
-  // 随机起始偏移（避免梳状滤波）
-  const maxOffset = Math.max(0, bufferDuration - duration)
-  const randomOffset = maxOffset > 0 ? Math.random() * maxOffset * 0.5 : 0
+  // 冲击从切片开头播，纹理仍随机偏移，避开梳状滤波。
+  const randomOffset = grainStartOffset(isImpact, bufferDuration, duration, Math.random())
   
   source.start(startTime, randomOffset, duration + 0.05)
   
@@ -590,7 +606,10 @@ function scheduleGrains(
     if (time > analysis.duration) continue
     
     const energy = getEnergyAtTime(analysis, time, params)
-    const nearImpact = isNearImpact(analysis, time, params.snap, params.transientThreshold, params)
+    // 冲击事件强制击发；纹理事件留给下面的密度修正，避免只按响度堆叠。
+    const activeEvent = findEventAt(analysis, time)
+    const nearImpact = activeEvent?.kind === 'impact'
+      || isNearImpact(analysis, time, params.snap, params.transientThreshold, params)
     
     // 动态扩展：使用指数函数
     const expandedEnergy = Math.pow(energy.total, DYNAMIC_EXPONENT)
@@ -633,11 +652,27 @@ function scheduleGrains(
       // 剧烈变化：允许更高密度
       smartDensity *= 1.3
     }
+
+    if (activeEvent?.kind === 'impact') {
+      smartDensity *= 1.25
+    } else if (activeEvent) {
+      // 纹理段按段内起伏决定疏密：平稳就少铺，起伏大再加颗粒。
+      const eventFlux = Math.min(1, Math.max(0, activeEvent.flux))
+      if (eventFlux < 0.12) {
+        const cap = activeEvent.kind === 'tonalTexture' ? 1.15 : 1.4
+        smartDensity = Math.min(smartDensity, cap)
+      } else {
+        smartDensity *= 1 + eventFlux * 0.35
+      }
+    }
     
-    // Impact Click 层
+    // Impact Click 层。主颗粒负责起音，这一层只加很轻的高频。
     if (nearImpact && params.impactBoost > 0) {
-      const clickPool = matrix.highNoise.length > 0 ? matrix.highNoise : matrix.highTonal
-      const clickSlice = pickRandomSlice(clickPool)
+      const clickAttack = attackPoolForBand(matrix.highNoise, matrix.highTonal)
+      const clickPool = clickAttack.length > 0
+        ? clickAttack
+        : (matrix.highNoise.length > 0 ? matrix.highNoise : matrix.highTonal)
+      const clickSlice = clickAttack.length > 0 ? pickImpactSlice(clickPool) : pickRandomSlice(clickPool)
       
       if (clickSlice) {
         const clickGain = 0.4 * (params.impactBoost / 100)
@@ -686,7 +721,10 @@ function scheduleGrains(
       // 留白：太弱的跳过
       if (gain < 0.03) continue
       
-      const pool = selectPool(matrix, band, params.tonalMix)
+      const attackPool = nearImpact
+        ? attackPoolForBand(bandPool(matrix, band, false), bandPool(matrix, band, true))
+        : []
+      const pool = attackPool.length > 0 ? attackPool : selectPool(matrix, band, params.tonalMix)
       
       // 使用智能密度
       const numGrains = Math.min(2, Math.max(1, Math.round(expandedBandEnergy * smartDensity)))
@@ -697,8 +735,12 @@ function scheduleGrains(
         
         // ========================================================
         // 分支逻辑：根据开关决定行为 (核心隔离)
+        // 冲击窗口优先有起音的切片，不再均匀抽频段池。
         // ========================================================
-        if (params.enablePitchSequence && refPitch.pitch > 0 && refPitch.confidence > 0.3) {
+        if (attackPool.length > 0) {
+          slice = pickImpactSlice(attackPool)
+          sequenceRate = 1.0
+        } else if (params.enablePitchSequence && refPitch.pitch > 0 && refPitch.confidence > 0.3) {
           // ===== 模式 A: 音高序列模式 (Linear Mode) =====
           // 使用最近邻搜索找到音高最接近的切片
           const result = findNearestSlice(pool, refPitch.pitch)
@@ -758,6 +800,7 @@ export function startGrainPreview(
   console.log('[GrainScheduler] Starting preview...')
   console.log('[GrainScheduler] Analysis duration:', analysis.duration)
   console.log('[GrainScheduler] Impact count:', analysis.impactTimes.length)
+  console.log('[GrainScheduler] Events:', analysis.events?.length ?? 0)
   console.log('[GrainScheduler] Automation:', automation ? 'enabled' : 'disabled')
   
   const ctx = audioContext

@@ -5,7 +5,6 @@
 
 import { useRef, useEffect, useState, useCallback } from 'react'
 import { Check, X } from 'lucide-react'
-import { useI18nStore } from '../store/i18nStore'
 
 interface SlicePosition {
   start: number
@@ -29,7 +28,6 @@ export function SlicePreview({
   onConfirm,
   onCancel,
 }: SlicePreviewProps) {
-  const { t } = useI18nStore()
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [slicePositions, setSlicePositions] = useState<SlicePosition[]>([])
   
